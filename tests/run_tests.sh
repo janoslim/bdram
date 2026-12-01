@@ -75,7 +75,10 @@ libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
 libc.madvise.restype = ctypes.c_int
 libc.mremap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int]
 libc.mremap.restype = ctypes.c_void_p
+libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+libc.mprotect.restype = ctypes.c_int
 
+PROT_NONE = 0
 PROT_RW = 3
 MAP_PRIV_ANON = 0x22
 MADV_DONTNEED = 4
@@ -115,6 +118,25 @@ assert a3 == a2
 assert libc.munmap(a3, 2 * MIB) == 0
 assert libc.munmap(b, 2 * MIB) == 0
 print("[PASS] mremap grow/shrink + neighbor isolation")
+
+# (e) PROT_NONE + mprotect(PROT_RW) dirty tracking and reuse zero-fill (glibc/mimalloc arena pattern)
+g1 = libc.mmap(None, 4 * MIB, PROT_NONE, MAP_PRIV_ANON, -1, 0)
+assert g1 and g1 != ctypes.c_void_p(-1).value
+assert libc.mprotect(g1, 4 * MIB, PROT_RW) == 0
+ctypes.memset(g1, 0xCC, 4 * MIB)
+assert libc.munmap(g1, 4 * MIB) == 0
+
+# Re-allocate same chunk first with PROT_RW, write, unmap, then with PROT_NONE + mprotect(PROT_RW): both must be 0!
+g2 = libc.mmap(None, 4 * MIB, PROT_RW, MAP_PRIV_ANON, -1, 0)
+assert ctypes.string_at(g2, 4096) == b"\x00" * 4096, "PROT_NONE+mprotect dirty chunk was not zeroed on PROT_RW reuse!"
+ctypes.memset(g2, 0xDD, 4 * MIB)
+assert libc.munmap(g2, 4 * MIB) == 0
+
+g3 = libc.mmap(None, 4 * MIB, PROT_NONE, MAP_PRIV_ANON, -1, 0)
+assert libc.mprotect(g3, 4 * MIB, PROT_RW) == 0
+assert ctypes.string_at(g3, 4096) == b"\x00" * 4096, "dirty chunk was not zeroed on PROT_NONE reuse!"
+assert libc.munmap(g3, 4 * MIB) == 0
+print("[PASS] PROT_NONE + mprotect(PROT_RW) zero-fill across chunk reuse")
 PY
 
 echo "=== 4. Verifying SIGKILL dead-PID chunk reaping ==="

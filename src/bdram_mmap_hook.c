@@ -5,18 +5,22 @@
  *   from a pre-striped multi-tier /dev/shm pool built by `bdram up` (highest-channel-width tier
  *   first, cascading cleanly down lower-width tiers and finally to normal OS mmap on exhaustion).
  *
- * Guarantees for real analytical and HPC runtimes (DuckDB jemalloc, Velox MmapAllocator, glibc, Rust):
+ * Guarantees for real analytical and HPC runtimes (DuckDB jemalloc, Velox glibc, DataFusion mimalloc):
  *   1. Bandwidth-priority tier allocation: scans from lowest chunk index (Tier 1 -> Tier 2 -> ...
  *      -> OS fallback) and immediately reuses Tier 1 once earlier mappings are unmapped.
  *   2. 2 MiB virtual alignment: every pool-backed mmap returns a 2 MiB-aligned pointer so aligned
  *      extent allocators (jemalloc, mimalloc) succeed without wasting syscalls trimming prefixes.
- *   3. Exact partial munmap tracking: per-chunk VA & length tracking safely handles head trims,
+ *   3. PROT_NONE + mprotect zero-fill safety: marks every allocated chunk dirty unconditionally and
+ *      temporarily maps PROT_READ|PROT_WRITE to zero dirty chunks before applying the requested prot,
+ *      preserving POSIX zero-fill guarantees across glibc/mimalloc PROT_NONE arena reservations.
+ *   4. Exact partial munmap tracking: per-chunk VA & length tracking safely handles head trims,
  *      tail trims, and splits without premature frees or leaks.
- *   4. mremap interception: growing or shrinking pool mappings never extends into adjacent
+ *   5. Scalable multi-threaded madvise(MADV_DONTNEED): lock-free VA-bounds fast path + process-local
+ *      rwlock bounded by g_local_max_chunk so 64-thread mimalloc/jemalloc workloads never contend on
+ *      the cross-process pool mutex.
+ *   6. mremap interception: growing or shrinking pool mappings never extends into adjacent
  *      MAP_SHARED pool chunks owned by other allocations.
- *   5. madvise(MADV_DONTNEED) zero-fill semantics: zeroes pool ranges in place so jemalloc purge
- *      assumptions hold without breaking the pre-striped physical page placement.
- *   6. Cross-process safety & crash recovery: PTHREAD_MUTEX_ROBUST + per-chunk owner_pid in
+ *   7. Cross-process safety & crash recovery: PTHREAD_MUTEX_ROBUST + per-chunk owner_pid in
  *      `<pool>.meta`, pthread_atfork child reset, automatic exit cleanup, and dead-PID reaping.
  *
  * Environment variables:
@@ -68,10 +72,15 @@ static uint32_t g_start_chunk = 0;
 static size_t g_min_intercept_bytes = BDRAM_DEFAULT_MIN_BYTES;
 static int32_t g_my_pid = 0;
 
-/* Process-local mapping state for chunks currently owned by g_my_pid (reset in forked children). */
+/* Process-local mapping state for chunks owned by g_my_pid.
+ * Lock ordering rule: never hold g_local_lock and meta_lock() simultaneously. */
+static pthread_rwlock_t g_local_lock = PTHREAD_RWLOCK_INITIALIZER;
 static uintptr_t g_local_va[BDRAM_MAX_POOL_CHUNKS];
 static uint32_t g_local_bytes[BDRAM_MAX_POOL_CHUNKS];
 static uint32_t g_local_owned_count = 0;
+static uint32_t g_local_max_chunk = 0;
+static uintptr_t g_local_min_va = UINTPTR_MAX;
+static uintptr_t g_local_max_va = 0;
 static __thread int g_in_hook = 0;
 
 static size_t round_up_page(size_t n) { return (n + BDRAM_PAGE_BYTES - 1ULL) & ~(BDRAM_PAGE_BYTES - 1ULL); }
@@ -109,7 +118,7 @@ static uint32_t reap_dead_pids_locked(void)
     if (pid > 0 && pid != g_my_pid) {
       if (kill((pid_t)pid, 0) == -1 && errno == ESRCH) {
         g_meta->owner_pid[c] = 0;
-        ++g_meta->reaped_chunks;
+        __atomic_fetch_add(&g_meta->reaped_chunks, 1ULL, __ATOMIC_RELAXED);
         ++reaped;
       }
     }
@@ -132,9 +141,13 @@ static void on_child_after_fork(void)
 {
   /* A forked child inherits shared mappings from its parent and must not release parent's owner_pid entries. */
   g_my_pid = (int32_t)getpid();
+  pthread_rwlock_init(&g_local_lock, NULL);
   memset(g_local_va, 0, sizeof(g_local_va));
   memset(g_local_bytes, 0, sizeof(g_local_bytes));
-  g_local_owned_count = 0;
+  __atomic_store_n(&g_local_owned_count, 0U, __ATOMIC_RELEASE);
+  g_local_max_chunk = 0;
+  __atomic_store_n(&g_local_min_va, UINTPTR_MAX, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_local_max_va, 0ULL, __ATOMIC_RELEASE);
 }
 
 static void ensure_initialized(void)
@@ -214,11 +227,11 @@ __attribute__((destructor)) static void preload_dtor(void)
     for (uint32_t c = 0; c < total && c < BDRAM_MAX_POOL_CHUNKS; ++c) {
       if (g_meta->owner_pid[c] == g_my_pid) { g_meta->owner_pid[c] = 0; }
     }
-    uint64_t const served = g_meta->served_calls;
-    uint64_t const fallback = g_meta->fallback_calls;
-    uint64_t const madv = g_meta->madvise_zeroed_calls;
-    uint64_t const mrem = g_meta->mremap_calls;
-    uint64_t const reaped = g_meta->reaped_chunks;
+    uint64_t const served = __atomic_load_n(&g_meta->served_calls, __ATOMIC_RELAXED);
+    uint64_t const fallback = __atomic_load_n(&g_meta->fallback_calls, __ATOMIC_RELAXED);
+    uint64_t const madv = __atomic_load_n(&g_meta->madvise_zeroed_calls, __ATOMIC_RELAXED);
+    uint64_t const mrem = __atomic_load_n(&g_meta->mremap_calls, __ATOMIC_RELAXED);
+    uint64_t const reaped = __atomic_load_n(&g_meta->reaped_chunks, __ATOMIC_RELAXED);
     uint32_t const pool_chunks = g_meta->total_chunks;
     meta_unlock();
 
@@ -264,9 +277,7 @@ static void* alloc_pool_or_os_internal(void* addr, size_t length, int prot, int 
 
   uint64_t const need64 = (length + BDRAM_CHUNK_BYTES - 1ULL) / BDRAM_CHUNK_BYTES;
   if (need64 == 0 || need64 > g_meta->total_chunks - g_start_chunk) {
-    meta_lock();
-    ++g_meta->fallback_calls;
-    meta_unlock();
+    __atomic_fetch_add(&g_meta->fallback_calls, 1ULL, __ATOMIC_RELAXED);
     return call_real_mmap(addr, length, prot, flags, fd, offset, is64);
   }
   uint32_t const need = (uint32_t)need64;
@@ -275,7 +286,7 @@ static void* alloc_pool_or_os_internal(void* addr, size_t length, int prot, int 
   uint32_t found = find_free_run_locked(need);
   if (found == g_meta->total_chunks && reap_dead_pids_locked() > 0) { found = find_free_run_locked(need); }
   if (found == g_meta->total_chunks) {
-    ++g_meta->fallback_calls;
+    __atomic_fetch_add(&g_meta->fallback_calls, 1ULL, __ATOMIC_RELAXED);
     meta_unlock();
     return call_real_mmap(addr, length, prot, flags, fd, offset, is64);
   }
@@ -284,7 +295,8 @@ static void* alloc_pool_or_os_internal(void* addr, size_t length, int prot, int 
   for (uint32_t c = found; c < found + need; ++c) {
     g_meta->owner_pid[c] = g_my_pid;
     if (g_meta->chunk_dirty[c]) { needs_zero = 1; }
-    if ((prot & PROT_WRITE) != 0) { g_meta->chunk_dirty[c] = 1; }
+    /* Mark dirty unconditionally: PROT_NONE reservations (glibc/mimalloc arenas) may gain PROT_WRITE via mprotect(). */
+    g_meta->chunk_dirty[c] = 1;
   }
   meta_unlock();
 
@@ -295,8 +307,8 @@ static void* alloc_pool_or_os_internal(void* addr, size_t length, int prot, int 
   if (raw_res == MAP_FAILED) {
     meta_lock();
     for (uint32_t c = found; c < found + need; ++c) { g_meta->owner_pid[c] = 0; }
-    ++g_meta->fallback_calls;
     meta_unlock();
+    __atomic_fetch_add(&g_meta->fallback_calls, 1ULL, __ATOMIC_RELAXED);
     return call_real_mmap(addr, length, prot, flags, fd, offset, is64);
   }
 
@@ -307,64 +319,122 @@ static void* alloc_pool_or_os_internal(void* addr, size_t length, int prot, int 
   if (aligned + map_len < res_end) { call_real_munmap((void*)(aligned + map_len), res_end - (aligned + map_len)); }
 
   off_t const file_off = (off_t)((uint64_t)found * BDRAM_CHUNK_BYTES);
-  void* ptr = call_real_mmap((void*)aligned, map_len, prot, MAP_SHARED | MAP_FIXED, g_pool_fd, file_off, is64);
+  int const map_prot = needs_zero ? (prot | PROT_READ | PROT_WRITE) : prot;
+  void* ptr = call_real_mmap((void*)aligned, map_len, map_prot, MAP_SHARED | MAP_FIXED, g_pool_fd, file_off, is64);
   if (ptr == MAP_FAILED) {
     call_real_munmap((void*)aligned, map_len);
     meta_lock();
     for (uint32_t c = found; c < found + need; ++c) { g_meta->owner_pid[c] = 0; }
-    ++g_meta->fallback_calls;
     meta_unlock();
+    __atomic_fetch_add(&g_meta->fallback_calls, 1ULL, __ATOMIC_RELAXED);
     return call_real_mmap(addr, length, prot, flags, fd, offset, is64);
   }
 
-  meta_lock();
+  if (needs_zero) {
+    memset(ptr, 0, map_len);
+    if (map_prot != prot && mprotect(ptr, map_len, prot) != 0) {
+      call_real_munmap(ptr, map_len);
+      meta_lock();
+      for (uint32_t c = found; c < found + need; ++c) { g_meta->owner_pid[c] = 0; }
+      meta_unlock();
+      __atomic_fetch_add(&g_meta->fallback_calls, 1ULL, __ATOMIC_RELAXED);
+      return call_real_mmap(addr, length, prot, flags, fd, offset, is64);
+    }
+  }
+
+  pthread_rwlock_wrlock(&g_local_lock);
   size_t rem = map_len;
   for (uint32_t i = 0; i < need; ++i) {
     uint32_t const c = found + i;
     size_t const slice = rem >= BDRAM_CHUNK_BYTES ? (size_t)BDRAM_CHUNK_BYTES : rem;
     g_local_va[c] = aligned + (uintptr_t)i * BDRAM_CHUNK_BYTES;
     g_local_bytes[c] = (uint32_t)slice;
-    ++g_local_owned_count;
     rem -= slice;
   }
-  ++g_meta->served_calls;
-  meta_unlock();
+  if (found + need > g_local_max_chunk) { g_local_max_chunk = found + need; }
+  uintptr_t const cur_min = __atomic_load_n(&g_local_min_va, __ATOMIC_RELAXED);
+  uintptr_t const cur_max = __atomic_load_n(&g_local_max_va, __ATOMIC_RELAXED);
+  if (aligned < cur_min) { __atomic_store_n(&g_local_min_va, aligned, __ATOMIC_RELEASE); }
+  if (aligned + map_len > cur_max) { __atomic_store_n(&g_local_max_va, aligned + map_len, __ATOMIC_RELEASE); }
+  __atomic_fetch_add(&g_local_owned_count, need, __ATOMIC_RELEASE);
+  pthread_rwlock_unlock(&g_local_lock);
 
-  if (needs_zero && (prot & PROT_WRITE) != 0) { memset(ptr, 0, map_len); }
+  __atomic_fetch_add(&g_meta->served_calls, 1ULL, __ATOMIC_RELAXED);
   return ptr;
 }
 
 static int munmap_internal(void* addr, size_t length)
 {
   int const rc = call_real_munmap(addr, length);
-  if (rc != 0 || g_meta == NULL || addr == NULL || length == 0 || g_local_owned_count == 0) { return rc; }
+  if (rc != 0 || g_meta == NULL || addr == NULL || length == 0 ||
+      __atomic_load_n(&g_local_owned_count, __ATOMIC_ACQUIRE) == 0) {
+    return rc;
+  }
 
   uintptr_t const u_beg = (uintptr_t)addr & ~(BDRAM_PAGE_BYTES - 1ULL);
   uintptr_t const u_end = round_up_page((uintptr_t)addr + length);
-  meta_lock();
-  uint32_t const total = g_meta->total_chunks;
-  for (uint32_t c = 0; c < total && g_local_owned_count > 0; ++c) {
+  uintptr_t const min_va = __atomic_load_n(&g_local_min_va, __ATOMIC_ACQUIRE);
+  uintptr_t const max_va = __atomic_load_n(&g_local_max_va, __ATOMIC_ACQUIRE);
+  if (u_end <= min_va || u_beg >= max_va) { return rc; }
+
+  uint32_t freed_stack[256];
+  uint32_t* freed = freed_stack;
+  uint32_t freed_cap = 256;
+  uint32_t freed_count = 0;
+
+  pthread_rwlock_wrlock(&g_local_lock);
+  uint32_t const limit = g_local_max_chunk;
+  for (uint32_t c = 0; c < limit; ++c) {
     uintptr_t const c_beg = g_local_va[c];
     if (c_beg == 0) { continue; }
     uintptr_t const c_end = c_beg + g_local_bytes[c];
     if (u_end <= c_beg || u_beg >= c_end) { continue; }
 
     if (u_beg <= c_beg && u_end >= c_end) {
-      /* Entire mapped portion of chunk c was unmapped: return chunk to pool. */
       g_local_va[c] = 0;
       g_local_bytes[c] = 0;
-      --g_local_owned_count;
-      if (g_meta->owner_pid[c] == g_my_pid) { g_meta->owner_pid[c] = 0; }
+      __atomic_fetch_sub(&g_local_owned_count, 1U, __ATOMIC_RELEASE);
+      if (freed_count == freed_cap) {
+        size_t const new_bytes = (size_t)freed_cap * 2ULL * sizeof(uint32_t);
+        uint32_t* bigger = (uint32_t*)raw_syscall_mmap(
+            NULL, round_up_page(new_bytes), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (bigger != MAP_FAILED) {
+          memcpy(bigger, freed, (size_t)freed_count * sizeof(uint32_t));
+          if (freed != freed_stack) {
+            raw_syscall_munmap(freed, round_up_page((size_t)freed_cap * sizeof(uint32_t)));
+          }
+          freed = bigger;
+          freed_cap *= 2U;
+        }
+      }
+      if (freed_count < freed_cap) { freed[freed_count++] = c; }
     } else if (u_beg <= c_beg && u_end < c_end) {
-      /* Prefix trim inside chunk c: shrink tracked range until remainder is also unmapped. */
       g_local_va[c] = u_end;
       g_local_bytes[c] = (uint32_t)(c_end - u_end);
     } else if (u_beg > c_beg && u_end >= c_end) {
-      /* Suffix trim inside chunk c. */
       g_local_bytes[c] = (uint32_t)(u_beg - c_beg);
     }
   }
-  meta_unlock();
+  while (g_local_max_chunk > 0 && g_local_va[g_local_max_chunk - 1] == 0) {
+    --g_local_max_chunk;
+  }
+  if (__atomic_load_n(&g_local_owned_count, __ATOMIC_RELAXED) == 0) {
+    __atomic_store_n(&g_local_min_va, UINTPTR_MAX, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_local_max_va, 0ULL, __ATOMIC_RELEASE);
+  }
+  pthread_rwlock_unlock(&g_local_lock);
+
+  if (freed_count > 0) {
+    meta_lock();
+    for (uint32_t i = 0; i < freed_count; ++i) {
+      uint32_t const c = freed[i];
+      if (g_meta->owner_pid[c] == g_my_pid) { g_meta->owner_pid[c] = 0; }
+    }
+    meta_unlock();
+  }
+  if (freed != freed_stack) {
+    raw_syscall_munmap(freed, round_up_page((size_t)freed_cap * sizeof(uint32_t)));
+  }
   return rc;
 }
 
@@ -404,29 +474,34 @@ int madvise(void* addr, size_t length, int advice)
   g_in_hook = 1;
   ensure_initialized();
 
-  if (g_meta != NULL && g_local_owned_count > 0 && addr != NULL && length > 0 &&
-      (advice == MADV_DONTNEED || advice == MADV_FREE)) {
+  if (g_meta != NULL && addr != NULL && length > 0 && (advice == MADV_DONTNEED || advice == MADV_FREE) &&
+      __atomic_load_n(&g_local_owned_count, __ATOMIC_ACQUIRE) > 0) {
     uintptr_t const req_beg = (uintptr_t)addr;
     uintptr_t const req_end = req_beg + length;
-    int in_pool = 0;
-    meta_lock();
-    uint32_t const total = g_meta->total_chunks;
-    for (uint32_t c = 0; c < total; ++c) {
-      uintptr_t const c_beg = g_local_va[c];
-      if (c_beg == 0) { continue; }
-      uintptr_t const c_end = c_beg + g_local_bytes[c];
-      if (req_beg < c_end && req_end > c_beg) {
-        in_pool = 1;
-        if (advice == MADV_DONTNEED) { ++g_meta->madvise_zeroed_calls; }
-        break;
+    uintptr_t const min_va = __atomic_load_n(&g_local_min_va, __ATOMIC_ACQUIRE);
+    uintptr_t const max_va = __atomic_load_n(&g_local_max_va, __ATOMIC_ACQUIRE);
+    if (req_end > min_va && req_beg < max_va) {
+      int in_pool = 0;
+      pthread_rwlock_rdlock(&g_local_lock);
+      uint32_t const limit = g_local_max_chunk;
+      for (uint32_t c = 0; c < limit; ++c) {
+        uintptr_t const c_beg = g_local_va[c];
+        if (c_beg == 0) { continue; }
+        if (req_beg < c_beg + g_local_bytes[c] && req_end > c_beg) {
+          in_pool = 1;
+          break;
+        }
       }
-    }
-    meta_unlock();
+      pthread_rwlock_unlock(&g_local_lock);
 
-    if (in_pool) {
-      if (advice == MADV_DONTNEED) { memset(addr, 0, length); }
-      g_in_hook = 0;
-      return 0;
+      if (in_pool) {
+        if (advice == MADV_DONTNEED) {
+          memset(addr, 0, length);
+          __atomic_fetch_add(&g_meta->madvise_zeroed_calls, 1ULL, __ATOMIC_RELAXED);
+        }
+        g_in_hook = 0;
+        return 0;
+      }
     }
   }
 
@@ -449,21 +524,22 @@ void* mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...
   ensure_initialized();
 
   int in_pool = 0;
-  if (g_meta != NULL && g_local_owned_count > 0 && old_address != NULL && old_size > 0) {
+  if (g_meta != NULL && __atomic_load_n(&g_local_owned_count, __ATOMIC_ACQUIRE) > 0 &&
+      old_address != NULL && old_size > 0) {
     uintptr_t const req_beg = (uintptr_t)old_address;
     uintptr_t const req_end = req_beg + old_size;
-    meta_lock();
-    uint32_t const total = g_meta->total_chunks;
-    for (uint32_t c = 0; c < total; ++c) {
+    pthread_rwlock_rdlock(&g_local_lock);
+    uint32_t const limit = g_local_max_chunk;
+    for (uint32_t c = 0; c < limit; ++c) {
       uintptr_t const c_beg = g_local_va[c];
       if (c_beg == 0) { continue; }
       if (req_beg < c_beg + g_local_bytes[c] && req_end > c_beg) {
         in_pool = 1;
-        ++g_meta->mremap_calls;
         break;
       }
     }
-    meta_unlock();
+    pthread_rwlock_unlock(&g_local_lock);
+    if (in_pool) { __atomic_fetch_add(&g_meta->mremap_calls, 1ULL, __ATOMIC_RELAXED); }
   }
 
   if (!in_pool) {
