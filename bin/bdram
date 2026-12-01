@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Turnkey CLI for balanced_dram_bw_mmap_hook (`bdram`):
+#   bdram inspect [--node N | --nodes 0,1] [--dmi-bin FILE]
+#   bdram up      [--node N | --nodes 0,1] [--max-pool-gib 512] [--reserve-free-gib 32] [--pool-path PATH]
+#   bdram status  [--pool-path PATH]
+#   bdram run     [--pool-path PATH] [--node N | --nodes 0,1] [--start-chunk N] [--min-bytes N] [--verbose] -- <cmd...>
+#   bdram bench   [--node N] [--threads T] [--buffer-mib 128] [--seconds 2.0] [--reps 3]
+#   bdram down    [--pool-path PATH]
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+BUILD_DIR="${BDRAM_BUILD_DIR:-$REPO_ROOT/build}"
+POOL_BIN="$BUILD_DIR/bdram_pool"
+PRELOAD_SO="$BUILD_DIR/libbdram_mmap.so"
+BENCH_BIN="$BUILD_DIR/bdram_bench"
+
+POOL_PATH="/dev/shm/bdram_pool"
+MAX_POOL_GIB="512"
+RESERVE_FREE_GIB="32"
+START_CHUNK="0"
+MIN_BYTES="2097152"
+VERBOSE=""
+NODE_ARG=""
+NODES_ARG=""
+
+usage() {
+  cat >&2 <<'EOF'
+Usage:
+  bdram inspect [--node N | --nodes 0,1] [--dmi-bin FILE]
+  bdram up      [--node N | --nodes 0,1] [--max-pool-gib 512] [--reserve-free-gib 32] [--pool-path /dev/shm/bdram_pool]
+  bdram status  [--pool-path /dev/shm/bdram_pool]
+  bdram run     [--pool-path /dev/shm/bdram_pool] [--node N | --nodes 0,1] [--start-chunk 0] [--min-bytes 2097152] [--verbose] -- <cmd...>
+  bdram bench   [--node N] [--threads T] [--buffer-mib 128] [--seconds 2.0] [--reps 3]
+  bdram down    [--pool-path /dev/shm/bdram_pool]
+EOF
+  exit 2
+}
+
+ensure_built() {
+  if [ ! -x "$POOL_BIN" ] || [ ! -f "$PRELOAD_SO" ] || [ ! -x "$BENCH_BIN" ]; then
+    make -C "$REPO_ROOT" -j"$(nproc)" all >/dev/null
+  fi
+}
+
+run_priv() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+CMD=${1:-}
+[ -n "$CMD" ] || usage
+shift
+
+case "$CMD" in
+  inspect)
+    ensure_built
+    # Reading /sys/firmware/dmi/tables/DMI typically requires root; use sudo when non-root unless --dmi-bin is given.
+    NEED_SUDO=1
+    for arg in "$@"; do
+      if [ "$arg" = "--dmi-bin" ]; then NEED_SUDO=0; fi
+    done
+    if [ "$NEED_SUDO" -eq 1 ] && [ ! -r /sys/firmware/dmi/tables/DMI ]; then
+      run_priv "$POOL_BIN" inspect "$@"
+    else
+      "$POOL_BIN" inspect "$@"
+    fi
+    ;;
+  up)
+    EXTRA_ARGS=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --pool-path) POOL_PATH=$2; shift 2 ;;
+        --max-pool-gib) MAX_POOL_GIB=$2; shift 2 ;;
+        --reserve-free-gib) RESERVE_FREE_GIB=$2; shift 2 ;;
+        --node) EXTRA_ARGS+=(--node "$2"); shift 2 ;;
+        --nodes) EXTRA_ARGS+=(--nodes "$2"); shift 2 ;;
+        --dmi-bin) EXTRA_ARGS+=(--dmi-bin "$2"); shift 2 ;;
+        *) echo "bdram up: unknown option: $1" >&2; usage ;;
+      esac
+    done
+    ensure_built
+    if [ -e "$POOL_PATH" ] || [ -e "${POOL_PATH}.meta" ]; then
+      echo "bdram up: pool already exists at $POOL_PATH (run 'bdram down --pool-path $POOL_PATH' first)" >&2
+      exit 1
+    fi
+    run_priv "$POOL_BIN" build "${EXTRA_ARGS[@]}" \
+      --max-pool-gib "$MAX_POOL_GIB" --reserve-free-gib "$RESERVE_FREE_GIB" \
+      --out-file "$POOL_PATH" --report "${POOL_PATH}.report.txt"
+    ;;
+  status)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --pool-path) POOL_PATH=$2; shift 2 ;;
+        *) echo "bdram status: unknown option: $1" >&2; usage ;;
+      esac
+    done
+    ensure_built
+    "$POOL_BIN" status --pool-file "$POOL_PATH"
+    ;;
+  run)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --pool-path) POOL_PATH=$2; shift 2 ;;
+        --node) NODE_ARG=$2; shift 2 ;;
+        --nodes) NODES_ARG=$2; shift 2 ;;
+        --start-chunk) START_CHUNK=$2; shift 2 ;;
+        --min-bytes) MIN_BYTES=$2; shift 2 ;;
+        --verbose) VERBOSE=1; shift ;;
+        --) shift; break ;;
+        *) break ;;
+      esac
+    done
+    [ $# -gt 0 ] || { echo "bdram run: missing command after --" >&2; usage; }
+    ensure_built
+    [ -f "$POOL_PATH" ] && [ -f "${POOL_PATH}.meta" ] || {
+      echo "bdram run: pool not found at $POOL_PATH (run 'bdram up' first)" >&2
+      exit 1
+    }
+    NEW_LD_PRELOAD="$PRELOAD_SO"
+    if [ -n "${LD_PRELOAD:-}" ]; then
+      NEW_LD_PRELOAD="${PRELOAD_SO}:${LD_PRELOAD}"
+    fi
+    ENV_ARGS=(
+      "BDRAM_POOL_PATH=$POOL_PATH"
+      "BDRAM_START_CHUNK=$START_CHUNK"
+      "BDRAM_MIN_BYTES=$MIN_BYTES"
+      "GLIBC_TUNABLES=glibc.malloc.mmap_threshold=$MIN_BYTES"
+      "LD_PRELOAD=$NEW_LD_PRELOAD"
+    )
+    [ -n "$VERBOSE" ] && ENV_ARGS+=("BDRAM_VERBOSE=1")
+
+    BIND_SPEC=""
+    [ -n "$NODE_ARG" ] && BIND_SPEC="$NODE_ARG"
+    [ -n "$NODES_ARG" ] && BIND_SPEC="$NODES_ARG"
+    if [ -n "$BIND_SPEC" ] && command -v numactl >/dev/null 2>&1; then
+      exec numactl --cpunodebind="$BIND_SPEC" --membind="$BIND_SPEC" env "${ENV_ARGS[@]}" "$@"
+    else
+      exec env "${ENV_ARGS[@]}" "$@"
+    fi
+    ;;
+  bench)
+    ensure_built
+    exec "$BENCH_BIN" "$@"
+    ;;
+  down)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --pool-path) POOL_PATH=$2; shift 2 ;;
+        *) echo "bdram down: unknown option: $1" >&2; usage ;;
+      esac
+    done
+    rm -f "$POOL_PATH" "${POOL_PATH}.meta" "${POOL_PATH}.report.txt"
+    echo "bdram down: removed $POOL_PATH (and .meta/.report.txt)"
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    echo "bdram: unknown subcommand: $CMD" >&2
+    usage
+    ;;
+esac
