@@ -186,9 +186,10 @@ static void* worker(void* arg) {
     assert(words[0] == 0ULL && words[511] == 0ULL);
     words[0] = magic;
     words[511] = magic;
-    for (int m = 0; m < 8; ++m) {
+    for (int m = 0; m < 1000; ++m) {
       assert(madvise((uint8_t*)p + 65536, 65536, MADV_DONTNEED) == 0);
     }
+    assert(mprotect((uint8_t*)p + 131072, 65536, PROT_READ | PROT_WRITE) == 0);
     /* Verify no other thread aliased our live chunk via munmap VA reuse! */
     assert(words[0] == magic && words[511] == magic);
     assert(munmap(p, CHUNK) == 0);
