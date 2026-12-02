@@ -19,7 +19,7 @@ $(BUILD_DIR)/bdram_pool: src/bdram_pool.cpp src/topology.cpp include/bdram_topol
 	$(CXX) $(CXXFLAGS) -pthread src/bdram_pool.cpp src/topology.cpp -o $@
 
 $(BUILD_DIR)/libbdram_mmap.so: src/bdram_mmap_hook.c include/bdram_meta.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -shared -fPIC -pthread src/bdram_mmap_hook.c -o $@ -ldl
+	$(CC) $(CFLAGS) -shared -fPIC -pthread src/bdram_mmap_hook.c -o $@.tmp.$$$$ -ldl && mv -f $@.tmp.$$$$ $@
 
 $(BUILD_DIR)/bdram_bench: src/bdram_bench.cpp src/topology.cpp include/bdram_topology.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -pthread src/bdram_bench.cpp src/topology.cpp -o $@

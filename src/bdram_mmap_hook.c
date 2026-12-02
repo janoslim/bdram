@@ -90,21 +90,46 @@ static __thread int g_in_hook = 0;
 
 static size_t round_up_page(size_t n) { return (n + BDRAM_PAGE_BYTES - 1ULL) & ~(BDRAM_PAGE_BYTES - 1ULL); }
 
-static void* raw_syscall_mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset)
+/* Direct x86_64 kernel syscall instruction so our exported `syscall()` wrapper never recurses into itself. */
+static long linux_raw_syscall6(long nr, long a1, long a2, long a3, long a4, long a5, long a6)
 {
-  return (void*)syscall(SYS_mmap, addr, length, prot, flags, fd, offset);
+#if defined(__x86_64__)
+  long ret;
+  register long r10 __asm__("r10") = a4;
+  register long r8 __asm__("r8") = a5;
+  register long r9 __asm__("r9") = a6;
+  __asm__ volatile("syscall"
+                   : "=a"(ret)
+                   : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9)
+                   : "rcx", "r11", "memory");
+  if ((unsigned long)ret >= (unsigned long)-4095L) {
+    errno = (int)(-ret);
+    return -1L;
+  }
+  return ret;
+#else
+#error "bdram currently requires x86_64 Linux"
+#endif
 }
 
-static int raw_syscall_munmap(void* addr, size_t length) { return (int)syscall(SYS_munmap, addr, length); }
+static void* raw_syscall_mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset)
+{
+  return (void*)linux_raw_syscall6(SYS_mmap, (long)addr, (long)length, prot, flags, fd, (long)offset);
+}
+
+static int raw_syscall_munmap(void* addr, size_t length)
+{
+  return (int)linux_raw_syscall6(SYS_munmap, (long)addr, (long)length, 0, 0, 0, 0);
+}
 
 static int raw_syscall_mprotect(void* addr, size_t length, int prot)
 {
-  return (int)syscall(SYS_mprotect, addr, length, prot);
+  return (int)linux_raw_syscall6(SYS_mprotect, (long)addr, (long)length, prot, 0, 0, 0);
 }
 
 static int raw_syscall_madvise(void* addr, size_t length, int advice)
 {
-  return (int)syscall(SYS_madvise, addr, length, advice);
+  return (int)linux_raw_syscall6(SYS_madvise, (long)addr, (long)length, advice, 0, 0, 0);
 }
 
 static void* call_real_mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset, int is64)
@@ -765,7 +790,10 @@ void* mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...
     new_address = va_arg(ap, void*);
     va_end(ap);
   }
-  if (g_in_hook) { return (void*)syscall(SYS_mremap, old_address, old_size, new_size, flags, new_address); }
+  if (g_in_hook) {
+    return (void*)linux_raw_syscall6(SYS_mremap, (long)old_address, (long)old_size, (long)new_size, flags,
+                                     (long)new_address, 0);
+  }
   g_in_hook = 1;
   ensure_initialized();
 
@@ -781,7 +809,8 @@ void* mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...
       res = (flags & MREMAP_FIXED) ? g_real_mremap(old_address, old_size, new_size, flags, new_address)
                                    : g_real_mremap(old_address, old_size, new_size, flags);
     } else {
-      res = (void*)syscall(SYS_mremap, old_address, old_size, new_size, flags, new_address);
+      res = (void*)linux_raw_syscall6(SYS_mremap, (long)old_address, (long)old_size, (long)new_size, flags,
+                                      (long)new_address, 0);
     }
     g_in_hook = 0;
     return res;
@@ -813,4 +842,35 @@ void* mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...
   munmap_internal(old_address, old_size);
   g_in_hook = 0;
   return np;
+}
+
+/* Intercept `syscall(SYS_mmap / munmap / mprotect / madvise / mremap, ...)` used by runtimes such as PyArrow's
+ * bundled mimalloc v2.1+ (`unix_mmap_prim` invokes `syscall@GLIBC_2.2.5` instead of `mmap()`). */
+long syscall(long number, ...)
+{
+  va_list ap;
+  va_start(ap, number);
+  long const a1 = va_arg(ap, long);
+  long const a2 = va_arg(ap, long);
+  long const a3 = va_arg(ap, long);
+  long const a4 = va_arg(ap, long);
+  long const a5 = va_arg(ap, long);
+  long const a6 = va_arg(ap, long);
+  va_end(ap);
+
+  if (g_in_hook) { return linux_raw_syscall6(number, a1, a2, a3, a4, a5, a6); }
+  switch (number) {
+    case SYS_mmap:
+      return (long)mmap((void*)a1, (size_t)a2, (int)a3, (int)a4, (int)a5, (off_t)a6);
+    case SYS_munmap:
+      return (long)munmap((void*)a1, (size_t)a2);
+    case SYS_mprotect:
+      return (long)mprotect((void*)a1, (size_t)a2, (int)a3);
+    case SYS_madvise:
+      return (long)madvise((void*)a1, (size_t)a2, (int)a3);
+    case SYS_mremap:
+      return (long)mremap((void*)a1, (size_t)a2, (size_t)a3, (int)a4, (void*)a5);
+    default:
+      return linux_raw_syscall6(number, a1, a2, a3, a4, a5, a6);
+  }
 }

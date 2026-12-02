@@ -160,6 +160,19 @@ assert ctypes.string_at(m1 + 2 * MIB, 4096) == b"\x00" * 4096
 assert ctypes.string_at(m1 + 2 * MIB + 8192, 4096) == b"\x00" * 4096
 assert libc.munmap(m1, 8 * MIB) == 0
 print("[PASS] middle-hole munmap + lazy PROT_NONE + mixed madvise(MADV_DONTNEED)")
+
+# (h) direct `syscall(SYS_mmap / SYS_munmap)` interception (PyArrow mimalloc v2.1+ pattern)
+libc.syscall.restype = ctypes.c_long
+SYS_mmap, SYS_munmap = 9, 11
+s1 = libc.syscall(
+    ctypes.c_long(SYS_mmap), ctypes.c_long(0), ctypes.c_long(4 * MIB),
+    ctypes.c_long(PROT_RW), ctypes.c_long(MAP_PRIV_ANON), ctypes.c_long(-1), ctypes.c_long(0)
+)
+assert s1 > 0, f"syscall(SYS_mmap) failed: {s1}"
+assert (s1 % (2 * MIB)) == 0, f"expected >=2 MiB pool alignment from syscall(SYS_mmap), got {hex(s1)}"
+ctypes.memset(s1, 0x42, 4096)
+assert libc.syscall(ctypes.c_long(SYS_munmap), ctypes.c_long(s1), ctypes.c_long(4 * MIB)) == 0
+print(f"[PASS] syscall(SYS_mmap / SYS_munmap) pool interception: {hex(s1)}")
 PY
 
 echo "=== 3b. Verifying 16-thread concurrent mmap/munmap/madvise isolation (no VMA-reuse aliasing or starvation) ==="
