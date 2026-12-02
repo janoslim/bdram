@@ -45,7 +45,7 @@ make test
 ## Notes
 
 - Pool-backed allocations use 4 KiB pages to interleave across disjoint physical regions.
-- `libbdram_mmap.so` also intercepts `munmap`, `madvise(MADV_DONTNEED)`, and `mremap` to maintain alignment, zero-fill semantics, and cross-process cleanup.
+- `libbdram_mmap.so` also intercepts `munmap`, `mprotect`, `madvise(MADV_DONTNEED)`, and `mremap` to maintain segment alignment, lazy `PROT_NONE` zero-fill semantics, and cross-process cleanup.
 
 ## License
 

@@ -137,7 +137,75 @@ assert libc.mprotect(g3, 4 * MIB, PROT_RW) == 0
 assert ctypes.string_at(g3, 4096) == b"\x00" * 4096, "dirty chunk was not zeroed on PROT_NONE reuse!"
 assert libc.munmap(g3, 4 * MIB) == 0
 print("[PASS] PROT_NONE + mprotect(PROT_RW) zero-fill across chunk reuse")
+
+# (f) mimalloc-style non-NULL alignment hint + 32/64 MiB segment alignment
+h1 = libc.mmap(0x20000000000, 32 * MIB, PROT_RW, MAP_PRIV_ANON, -1, 0)
+assert h1 and h1 != ctypes.c_void_p(-1).value, "hinted 32 MiB mmap failed"
+assert (h1 % (32 * MIB)) == 0, f"expected >=32 MiB alignment, got {hex(h1)}"
+ctypes.memset(h1, 0x5A, 65536)
+assert libc.munmap(h1, 32 * MIB) == 0
+print(f"[PASS] non-NULL hint + 32 MiB alignment: {hex(h1)}")
+
+# (g) middle-hole munmap + lazy PROT_NONE partial mprotect + madvise(MADV_DONTNEED) safety
+m1 = libc.mmap(None, 8 * MIB, PROT_NONE, MAP_PRIV_ANON, -1, 0)
+assert m1 and m1 != ctypes.c_void_p(-1).value
+assert libc.mprotect(m1 + 2 * MIB, 2 * MIB, PROT_RW) == 0
+assert ctypes.string_at(m1 + 2 * MIB, 4096) == b"\x00" * 4096
+ctypes.memset(m1 + 2 * MIB, 0x7E, 2 * MIB)
+# Punch a 4 KiB unmapped hole right inside the committed middle chunk
+assert libc.munmap(m1 + 2 * MIB + 4096, 4096) == 0
+# madvise across the entire 8 MiB (spanning PROT_NONE, committed RW, and unmapped hole) must not fault
+assert libc.madvise(m1, 8 * MIB, MADV_DONTNEED) == 0
+assert ctypes.string_at(m1 + 2 * MIB, 4096) == b"\x00" * 4096
+assert ctypes.string_at(m1 + 2 * MIB + 8192, 4096) == b"\x00" * 4096
+assert libc.munmap(m1, 8 * MIB) == 0
+print("[PASS] middle-hole munmap + lazy PROT_NONE + mixed madvise(MADV_DONTNEED)")
 PY
+
+echo "=== 3b. Verifying 16-thread concurrent mmap/munmap/madvise isolation (no VMA-reuse aliasing or starvation) ==="
+gcc -O2 -pthread -x c - -o "${POOL_PATH}_mt" <<'EOF'
+#define _GNU_SOURCE
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#define THREADS 16
+#define ITERS 80
+#define CHUNK (2ULL * 1024ULL * 1024ULL)
+
+static void* worker(void* arg) {
+  uint64_t const tid = (uint64_t)(uintptr_t)arg + 1ULL;
+  uint64_t const magic = 0xA5A5000000000000ULL | (tid << 32) | tid;
+  for (int it = 0; it < ITERS; ++it) {
+    void* p = mmap(NULL, CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(p != MAP_FAILED);
+    volatile uint64_t* words = (volatile uint64_t*)p;
+    assert(words[0] == 0ULL && words[511] == 0ULL);
+    words[0] = magic;
+    words[511] = magic;
+    for (int m = 0; m < 8; ++m) {
+      assert(madvise((uint8_t*)p + 65536, 65536, MADV_DONTNEED) == 0);
+    }
+    /* Verify no other thread aliased our live chunk via munmap VA reuse! */
+    assert(words[0] == magic && words[511] == magic);
+    assert(munmap(p, CHUNK) == 0);
+  }
+  return NULL;
+}
+
+int main(void) {
+  pthread_t th[THREADS];
+  for (uintptr_t t = 0; t < THREADS; ++t) assert(pthread_create(&th[t], NULL, worker, (void*)t) == 0);
+  for (uintptr_t t = 0; t < THREADS; ++t) assert(pthread_join(th[t], NULL) == 0);
+  puts("[PASS] 16-thread concurrent mmap/munmap/madvise zero-aliasing & zero-starvation");
+  return 0;
+}
+EOF
+BDRAM_POOL_PATH="$POOL_PATH" BDRAM_VERBOSE=1 LD_PRELOAD="$BUILD_DIR/libbdram_mmap.so" "${POOL_PATH}_mt"
+rm -f "${POOL_PATH}_mt"
 
 echo "=== 4. Verifying SIGKILL dead-PID chunk reaping ==="
 BDRAM_POOL_PATH="$POOL_PATH" LD_PRELOAD="$BUILD_DIR/libbdram_mmap.so" \
