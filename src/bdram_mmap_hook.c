@@ -326,11 +326,9 @@ __attribute__((destructor)) static void preload_dtor(void)
               (int)g_my_pid, (unsigned long long)served, (unsigned long long)fallback, (unsigned long long)madv,
               (unsigned long long)mrem, (unsigned long long)reaped, g_start_chunk, pool_chunks);
     }
-    if (g_arena_base != 0 && g_arena_end > g_arena_base) {
-      call_real_munmap((void*)g_arena_base, g_arena_end - g_arena_base);
-      g_arena_base = 0;
-      g_arena_end = 0;
-    }
+    /* Keep `[g_arena_base, g_arena_end)` mapped until kernel `exit_group` tears down the address space:
+     * LD_PRELOAD destructors run before allocator destructors (e.g. mimalloc `_mi_process_done`) and
+     * detached runtime threads (e.g. Tokio workers) may still touch heap pages during process exit. */
     call_real_munmap(g_meta, sizeof(struct BdramPoolMeta));
     g_meta = NULL;
   }
@@ -363,7 +361,7 @@ static uint32_t find_free_run_locked(uint32_t need, uint32_t align_chunks)
 
 static void release_chunks_to_pool(const uint32_t* freed, uint32_t count)
 {
-  if (count == 0) { return; }
+  if (count == 0 || g_meta == NULL) { return; }
   meta_lock();
   for (uint32_t i = 0; i < count; ++i) {
     uint32_t const c = freed[i];
