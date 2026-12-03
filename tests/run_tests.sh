@@ -242,4 +242,33 @@ echo "$STATUS_OUT"
 echo "$STATUS_OUT" | grep -q "reaped_chunks_now 4"
 echo "$STATUS_OUT" | grep -q "used_chunks=0"
 echo "[PASS] SIGKILL dead-PID reaping recovered all 4 chunks cleanly"
+
+echo "=== 5. Verifying parallel scrub and clean-first chunk reuse ==="
+SCRUB_OUT=$("$BUILD_DIR/bdram_pool" scrub --pool-file "$POOL_PATH")
+echo "$SCRUB_OUT"
+echo "$SCRUB_OUT" | grep -qE "scrubbed_chunks [1-9]"
+STATUS_AFTER_SCRUB=$("$BUILD_DIR/bdram_pool" status --pool-file "$POOL_PATH")
+echo "$STATUS_AFTER_SCRUB"
+echo "$STATUS_AFTER_SCRUB" | grep -q "dirty_free_chunks=0"
+BDRAM_POOL_PATH="$POOL_PATH" LD_PRELOAD="$BUILD_DIR/libbdram_mmap.so" \
+python3 - <<'PY'
+import ctypes
+libc = ctypes.CDLL(None)
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+libc.mmap.restype = ctypes.c_void_p
+libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+libc.munmap.restype = ctypes.c_int
+MIB = 1024 * 1024
+# Allocate chunk 0, dirty it, free it; next 2 MiB alloc must prefer clean chunk 1 before reusing dirty chunk 0.
+p0 = libc.mmap(None, 2 * MIB, 3, 0x22, -1, 0)
+assert p0 and p0 != ctypes.c_void_p(-1).value
+assert ctypes.string_at(p0, 4096) == b"\x00" * 4096
+ctypes.memset(p0, 0x55, 2 * MIB)
+assert libc.munmap(p0, 2 * MIB) == 0
+p1 = libc.mmap(None, 2 * MIB, 3, 0x22, -1, 0)
+assert p1 != p0, f"expected clean-first allocation to skip dirty chunk {hex(p0)}, got {hex(p1)}"
+assert ctypes.string_at(p1, 4096) == b"\x00" * 4096
+assert libc.munmap(p1, 2 * MIB) == 0
+print(f"[PASS] clean-first selection picked {hex(p1)} over dirty {hex(p0)}")
+PY
 echo "=== ALL TESTS PASSED ==="

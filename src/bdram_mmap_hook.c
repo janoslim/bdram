@@ -53,6 +53,9 @@
 #ifndef MADV_FREE
 #define MADV_FREE 8
 #endif
+#ifndef MADV_HUGEPAGE
+#define MADV_HUGEPAGE 14
+#endif
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
@@ -364,7 +367,7 @@ __attribute__((destructor)) static void preload_dtor(void)
   g_in_hook = 0;
 }
 
-static uint32_t find_free_run_locked(uint32_t need, uint32_t align_chunks)
+static uint32_t find_free_run_locked(uint32_t need, uint32_t align_chunks, int require_clean)
 {
   uint32_t const total = g_meta->total_chunks;
   uint32_t run = 0;
@@ -375,7 +378,8 @@ static uint32_t find_free_run_locked(uint32_t need, uint32_t align_chunks)
       c = next_aligned - 1U;
       continue;
     }
-    if (g_meta->owner_pid[c] == 0) {
+    int const is_free = (g_meta->owner_pid[c] == 0) && (!require_clean || g_meta->chunk_dirty[c] == 0);
+    if (is_free) {
       if (++run == need) { return c + 1U - need; }
     } else {
       run = 0;
@@ -496,11 +500,16 @@ static void* alloc_pool_or_os_internal(void* addr, size_t length, int prot, int 
                  : 1U);
 
   meta_lock();
-  uint32_t found = find_free_run_locked(need, align_chunks);
-  if (found == g_meta->total_chunks && align_chunks > 1U) { found = find_free_run_locked(need, 1U); }
+  /* Prefer clean (already-zeroed) runs first so measured passes avoid synchronous single-thread eager_zero. */
+  uint32_t found = find_free_run_locked(need, align_chunks, 1);
+  if (found == g_meta->total_chunks && align_chunks > 1U) { found = find_free_run_locked(need, 1U, 1); }
+  if (found == g_meta->total_chunks) { found = find_free_run_locked(need, align_chunks, 0); }
+  if (found == g_meta->total_chunks && align_chunks > 1U) { found = find_free_run_locked(need, 1U, 0); }
   if (found == g_meta->total_chunks && reap_dead_pids_locked() > 0) {
-    found = find_free_run_locked(need, align_chunks);
-    if (found == g_meta->total_chunks && align_chunks > 1U) { found = find_free_run_locked(need, 1U); }
+    found = find_free_run_locked(need, align_chunks, 1);
+    if (found == g_meta->total_chunks && align_chunks > 1U) { found = find_free_run_locked(need, 1U, 1); }
+    if (found == g_meta->total_chunks) { found = find_free_run_locked(need, align_chunks, 0); }
+    if (found == g_meta->total_chunks && align_chunks > 1U) { found = find_free_run_locked(need, 1U, 0); }
   }
   if (found == g_meta->total_chunks) {
     __atomic_fetch_add(&g_meta->fallback_calls, 1ULL, __ATOMIC_RELAXED);
@@ -530,6 +539,12 @@ static void* alloc_pool_or_os_internal(void* addr, size_t length, int prot, int 
     meta_unlock();
     __atomic_fetch_add(&g_meta->fallback_calls, 1ULL, __ATOMIC_RELAXED);
     return call_real_mmap(addr, length, prot, flags, fd, offset, is64);
+  }
+
+  /* Opt in to 2 MiB PMD mappings (ShmemPmdMapped) when shmem_enabled=advise is active on the host. */
+  if (map_len >= BDRAM_CHUNK_BYTES) {
+    size_t const huge_len = map_len & ~(BDRAM_CHUNK_BYTES - 1ULL);
+    raw_syscall_madvise(ptr, huge_len, MADV_HUGEPAGE);
   }
 
   if (eager_zero) {

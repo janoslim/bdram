@@ -3,6 +3,7 @@
 #   bdram inspect [--node N | --nodes 0,1] [--dmi-bin FILE]
 #   bdram up      [--node N | --nodes 0,1] [--max-pool-gib 512] [--reserve-free-gib 32] [--pool-path PATH]
 #   bdram status  [--pool-path PATH]
+#   bdram scrub   [--pool-path PATH]
 #   bdram run     [--pool-path PATH] [--node N | --nodes 0,1] [--start-chunk N] [--min-bytes N] [--verbose] -- <cmd...>
 #   bdram bench   [--node N] [--threads T] [--buffer-mib 128] [--seconds 2.0] [--reps 3]
 #   bdram down    [--pool-path PATH]
@@ -30,6 +31,7 @@ Usage:
   bdram inspect [--node N | --nodes 0,1] [--dmi-bin FILE]
   bdram up      [--node N | --nodes 0,1] [--max-pool-gib 512] [--reserve-free-gib 32] [--pool-path /dev/shm/bdram_pool]
   bdram status  [--pool-path /dev/shm/bdram_pool]
+  bdram scrub   [--pool-path /dev/shm/bdram_pool]
   bdram run     [--pool-path /dev/shm/bdram_pool] [--node N | --nodes 0,1] [--start-chunk 0] [--min-bytes 2097152] [--verbose] -- <cmd...>
   bdram bench   [--node N] [--threads T] [--buffer-mib 128] [--seconds 2.0] [--reps 3]
   bdram down    [--pool-path /dev/shm/bdram_pool]
@@ -87,6 +89,12 @@ case "$CMD" in
       echo "bdram up: pool already exists at $POOL_PATH (run 'bdram down --pool-path $POOL_PATH' first)" >&2
       exit 1
     fi
+    # tmpfs (/dev/shm) ignores /sys/kernel/mm/transparent_hugepage/shmem_enabled unless mounted with huge=advise.
+    if [[ "$POOL_PATH" == /dev/shm/* ]] && ! findmnt -n -o OPTIONS /dev/shm 2>/dev/null | grep -qwE 'huge=(advise|always|within_size)'; then
+      if run_priv mount -o remount,huge=advise /dev/shm 2>/dev/null; then
+        printf 'never\n' > "${POOL_PATH}.prev_shm_huge"
+      fi
+    fi
     run_priv "$POOL_BIN" build "${EXTRA_ARGS[@]}" \
       --max-pool-gib "$MAX_POOL_GIB" --reserve-free-gib "$RESERVE_FREE_GIB" \
       --out-file "$POOL_PATH" --report "${POOL_PATH}.report.txt"
@@ -100,6 +108,16 @@ case "$CMD" in
     done
     ensure_built
     "$POOL_BIN" status --pool-file "$POOL_PATH"
+    ;;
+  scrub)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --pool-path) POOL_PATH=$2; shift 2 ;;
+        *) echo "bdram scrub: unknown option: $1" >&2; usage ;;
+      esac
+    done
+    ensure_built
+    "$POOL_BIN" scrub --pool-file "$POOL_PATH"
     ;;
   run)
     while [ $# -gt 0 ]; do
@@ -153,7 +171,19 @@ case "$CMD" in
         *) echo "bdram down: unknown option: $1" >&2; usage ;;
       esac
     done
-    rm -f "$POOL_PATH" "${POOL_PATH}.meta" "${POOL_PATH}.report.txt"
+    if [ -f "${POOL_PATH}.prev_shmem_enabled" ]; then
+      PREV_SHMEM=$(cat "${POOL_PATH}.prev_shmem_enabled" 2>/dev/null || true)
+      if [ -n "$PREV_SHMEM" ] && [ -w /sys/kernel/mm/transparent_hugepage/shmem_enabled -o "$(id -u)" -ne 0 ]; then
+        run_priv sh -c "printf '%s\n' '$PREV_SHMEM' > /sys/kernel/mm/transparent_hugepage/shmem_enabled" 2>/dev/null || true
+      fi
+    fi
+    if [ -f "${POOL_PATH}.prev_shm_huge" ]; then
+      PREV_SHM_HUGE=$(cat "${POOL_PATH}.prev_shm_huge" 2>/dev/null || true)
+      if [ -n "$PREV_SHM_HUGE" ]; then
+        run_priv mount -o "remount,huge=${PREV_SHM_HUGE}" /dev/shm 2>/dev/null || true
+      fi
+    fi
+    rm -f "$POOL_PATH" "${POOL_PATH}.meta" "${POOL_PATH}.report.txt" "${POOL_PATH}.prev_shmem_enabled" "${POOL_PATH}.prev_shm_huge"
     echo "bdram down: removed $POOL_PATH (and .meta/.report.txt)"
     ;;
   -h|--help|help)

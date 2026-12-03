@@ -28,10 +28,13 @@ make test
 # Check pool usage and counters
 ./bin/bdram status
 
+# Zero free dirty chunks in parallel across target-node CPUs (preserves 2 MiB THPs)
+./bin/bdram scrub
+
 # Run the built-in multi-threaded DRAM bandwidth benchmark
 ./bin/bdram bench --node 0
 
-# Remove the pool and return memory to the OS
+# Remove the pool and return memory to the OS (also restores shmem_enabled)
 ./bin/bdram down
 ```
 
@@ -44,7 +47,8 @@ make test
 
 ## Notes
 
-- Pool-backed allocations use 4 KiB pages to interleave across disjoint physical regions.
+- Pool-backed allocations stripe across disjoint physical regions at **2 MiB chunk** granularity and opt in to `MADV_HUGEPAGE` (temporarily remounting `/dev/shm` with `huge=advise` and setting `shmem_enabled=advise` during `bdram up`, restoring both on `bdram down`), preserving full multi-channel bandwidth with 2 MiB PMD (`ShmemPmdMapped`) TLB coverage.
+- `libbdram_mmap.so` prefers clean (already-zeroed) pool chunks first, and `bdram scrub` zeroes free dirty chunks in parallel across target-node CPUs without punching holes so measured passes avoid synchronous single-thread zeroing stalls.
 - `libbdram_mmap.so` also intercepts `munmap`, `mprotect`, `madvise(MADV_DONTNEED)`, `mremap`, and `syscall(SYS_mmap/...)` (used by runtimes like PyArrow's bundled `mimalloc`) to maintain segment alignment, lazy `PROT_NONE` zero-fill semantics, and cross-process cleanup.
 
 ## License

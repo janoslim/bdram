@@ -452,10 +452,10 @@ std::vector<TierPlan> synthesize_tiers(const std::vector<PhysicalRegion>& region
 
   std::uint32_t remaining_chunks = max_chunks;
   while (remaining_chunks > 0 && plans.size() < BDRAM_MAX_TIERS) {
-    // Collect active regions that can contribute at least one page.
+    // Collect active regions that can contribute at least one full 2 MiB chunk.
     std::vector<std::size_t> active;
     for (std::size_t i = 0; i < m; ++i) {
-      if (rem[i] >= CHUNK_PAGES / 2) { active.push_back(i); }
+      if (rem[i] >= CHUNK_PAGES) { active.push_back(i); }
     }
     if (active.empty()) { break; }
 
@@ -487,8 +487,9 @@ std::vector<TierPlan> synthesize_tiers(const std::vector<PhysicalRegion>& region
         weights.push_back(c);
         cycle_len += c;
       }
-      // Align block size to both 2 MiB chunks (512 pages) and exact integer multiples of cycle_len pages.
-      std::size_t const block_chunks = cycle_len / std::gcd<std::size_t>(CHUNK_PAGES, cycle_len);
+      // Align block size to exact integer multiples of cycle_len 2 MiB chunks so every 2 MiB pool chunk
+      // belongs wholly to one physical region and can be backed by an unsplit 2 MiB shmem THP (ShmemPmdMapped).
+      std::size_t const block_chunks = cycle_len;
       if (block_chunks == 0 || block_chunks > remaining_chunks) { return; }
       std::size_t const block_pages = block_chunks * CHUNK_PAGES;
       std::size_t max_blocks = remaining_chunks / block_chunks;
